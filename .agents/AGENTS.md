@@ -23,6 +23,16 @@ Do not register redundant memories.
 
 If `~/.optmem/memo note` asks a compression: do it before your next action.
 
+### When compressing: keep the story, not a list
+
+A compressed line is read later by someone who wasn't there. Write what
+that stretch was about, the way a friend would retell it: what happened,
+what changed, what it meant. "Kote fell in love with Tokyo", not "Kote did
+A; B; C; D was cool; E". One or two threads, in plain sentences. Keep the
+names of people and projects, and decisions that still hold. Drop commit
+ids, version numbers and small fixes: zooming in always brings them back.
+Say how something felt only when the memories say so.
+
 Never edit or delete anything under `~/.optmem/memory`: the tool manages it.
 
 ### When you need an old memory: search, or navigate
