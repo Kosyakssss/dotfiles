@@ -12,8 +12,8 @@ fish_add_path --global --move --path \
     "$HOME/.optmem" \
     "$BUN_INSTALL/bin"
 
-set --global --export EDITOR nvim
-set --global --export VISUAL nvim
+set --global --export EDITOR hx
+set --global --export VISUAL hx
 set --global --export RIPGREP_CONFIG_PATH "$HOME/.config/.ripgreprc"
 
 if status is-interactive
