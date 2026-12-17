@@ -276,23 +276,33 @@ local function set_cursors_from_ranges(ranges, primary_idx, populate_gv)
   save_spans(valid)
 end
 
-local function highlight_ranges(ranges, hl_first, hl_rest)
+local function highlight_ranges(ranges, hl_group, priority)
   local buf = vim.api.nvim_get_current_buf()
-  for i, r in ipairs(ranges) do
+  for _, r in ipairs(ranges) do
     if r.er > r.sr or r.ec > r.sc then
       vim.api.nvim_buf_set_extmark(buf, PREVIEW_NS, r.sr, r.sc, {
         end_row = r.er,
         end_col = r.ec,
-        hl_group = (i == 1 and hl_first) or hl_rest or hl_first,
-        priority = 4200,
+        hl_group = hl_group,
+        priority = priority or 4200,
       })
     end
   end
 end
 
-local function prompt_regex(prompt, preview_fn)
+local function prompt_regex(prompt, preview_fn, visual_base)
   local buf = vim.api.nvim_get_current_buf()
   local aug = vim.api.nvim_create_augroup("MulticursorPreview", { clear = true })
+  local was_visual = is_visual()
+
+  -- Neovim's native Visual highlight always draws over extmarks, hiding live preview.
+  -- Temporarily replace it with a lower-priority Visual extmark so preview highlights
+  -- (priority 4200) render crisply on top of the grey selection.
+  if was_visual and visual_base then
+    exit_visual()
+    highlight_ranges(visual_base, "Visual", 4100)
+    vim.cmd.redraw()
+  end
 
   if preview_fn then
     vim.api.nvim_create_autocmd("CmdlineChanged", {
@@ -300,6 +310,9 @@ local function prompt_regex(prompt, preview_fn)
       pattern = "@",
       callback = function()
         vim.api.nvim_buf_clear_namespace(buf, PREVIEW_NS, 0, -1)
+        if was_visual and visual_base then
+          highlight_ranges(visual_base, "Visual", 4100)
+        end
         local pat = vim.fn.getcmdline()
         if pat ~= "" then
           pcall(preview_fn, pat)
@@ -312,7 +325,12 @@ local function prompt_regex(prompt, preview_fn)
   local ok, pat = pcall(vim.fn.input, prompt)
   vim.api.nvim_del_augroup_by_id(aug)
   vim.api.nvim_buf_clear_namespace(buf, PREVIEW_NS, 0, -1)
-  if not ok or pat == "" then return nil end
+  if not ok or pat == "" then
+    if was_visual and visual_base then
+      vim.cmd("normal! gv")
+    end
+    return nil
+  end
   return pat
 end
 
@@ -416,8 +434,8 @@ end
 function M.select_regex_visual()
   local ranges = get_visual_ranges()
   local pat = prompt_regex("Select regex: ", function(p)
-    highlight_ranges(match_ranges_in_ranges(ranges, p), "IncSearch", "Search")
-  end)
+    highlight_ranges(match_ranges_in_ranges(ranges, p), "Search")
+  end, ranges)
   if not pat then return end
 
   local ok, found = pcall(match_ranges_in_ranges, ranges, pat)
@@ -449,7 +467,7 @@ function M.select_regex_buffer()
         found[#found + 1] = { sr = msr, sc = msc, er = mer, ec = mec }
       end
     end
-    highlight_ranges(found, "IncSearch", "Search")
+    highlight_ranges(found, "Search")
   end)
   if not pat then return end
 
@@ -498,9 +516,9 @@ function M.split_regex_visual()
   local ranges = get_visual_ranges()
   local pat = prompt_regex("Split regex: ", function(p)
     local pieces, delims = split_ranges_in_ranges(ranges, p)
-    highlight_ranges(pieces, "IncSearch", "Search")
-    highlight_ranges(delims, "DiffDelete", "DiffDelete")
-  end)
+    highlight_ranges(pieces, "Search")
+    highlight_ranges(delims, "DiffDelete")
+  end, ranges)
   if not pat then return end
 
   local ok, pieces = pcall(split_ranges_in_ranges, ranges, pat)
@@ -530,6 +548,7 @@ function M.filter_regex(keep)
     end
   end
 
+  local visual_base = is_visual() and ranges or nil
   local pat = prompt_regex(keep and "Keep regex: " or "Drop regex: ", function(p)
     local kept_hl, drop_hl = {}, {}
     if ranges then
@@ -552,9 +571,9 @@ function M.filter_regex(keep)
         end
       end
     end
-    highlight_ranges(kept_hl, "IncSearch", "Search")
-    highlight_ranges(drop_hl, "DiffDelete", "DiffDelete")
-  end)
+    highlight_ranges(kept_hl, "Search")
+    highlight_ranges(drop_hl, "DiffDelete")
+  end, visual_base)
   if not pat then return end
 
   if ranges then
