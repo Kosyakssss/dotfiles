@@ -1,21 +1,30 @@
--- Native multicursor helpers built on Neovim 0.13's nvim.multicursor engine.
+-- Native Normal-first multicursor helpers on top of Neovim 0.13's nvim.multicursor.
 --
 -- Mental model:
+--   Everything lands in Normal mode (with `follow` on) so all Vim commands
+--   (i, a, cw, ci", u, w, f, ...) keep working naturally. Per-cursor `gv` is
+--   still populated after regex select/split when you want the exact match.
+--
 --   Plain keys = Vim (+ native 0.13: Q, q=, zq, gQ, g<C-a>, <C-l>).
---   Visual s/S = select / split regex inside selection(s).
---   Alt layer  = multicursor selection manipulation (Shift = opposite/inverse):
---     <M-s>         select regex across whole buffer (lands in Visual + follow)
---     <M-k> / <M-K> keep / drop cursors or selections matching regex
+--   Visual s/S = select / split regex inside selection(s) -> Normal cursors.
+--   Alt layer  = multicursor manipulation (Shift = opposite/inverse):
+--     <M-s>         select regex across whole buffer -> Normal cursors + follow
+--     <M-k> / <M-K> keep / drop cursors matching regex (span text if fresh, else line)
 --     <M-c> / <M-C> add cursor down / up at same column (skipping shorter lines)
---     ( / )         rotate primary cursor prev / next (when multicursors active)
---     <M-(> / <M-)> rotate selection contents left / right
+--     ( / )         rotate primary cursor prev / next (falls back to Vim when inactive)
+--     <M-(> / <M-)> rotate contents left / right (Normal: fresh spans or word; Visual: selections)
 --     <M-x> / <M-,> drop primary cursor and move to next
---     <M-a>         align cursors vertically (multi-column aware)
+--     <M-a>         align cursors vertically (multi-column & UTF-8 aware)
 
 local M = {}
 
 local MC_NS = vim.api.nvim_create_namespace("nvim.multicursor")
 local VIS_NS = vim.api.nvim_create_namespace("nvim.multicursor.visual")
+
+-- Per-buffer cache of exact spans from s / S / <M-s> / rotate so Normal-mode
+-- rotate and same-line filter work without keeping you trapped in Visual mode.
+-- Entry: { tick = integer, ranges = { { sr, sc, er, ec }, ... } }
+local span_cache = {}
 
 local function is_active()
   return #vim.api.nvim_buf_get_extmarks(0, MC_NS, 0, -1, { limit = 1 }) > 0
@@ -26,14 +35,14 @@ local function is_visual()
   return m == "v" or m == "V" or m == "\22"
 end
 
+local function line_text(row0)
+  return vim.api.nvim_buf_get_lines(0, row0, row0 + 1, false)[1] or ""
+end
+
 local function char_byte_len(line, col0)
   if col0 >= #line then return 0 end
   local ch = vim.fn.strcharpart(line:sub(col0 + 1), 0, 1)
   return math.max(1, #ch)
-end
-
-local function line_text(row0)
-  return vim.api.nvim_buf_get_lines(0, row0, row0 + 1, false)[1] or ""
 end
 
 local function sort_ranges(ranges)
@@ -47,6 +56,63 @@ end
 
 local function range_eq(a, b)
   return a.sr == b.sr and a.sc == b.sc and a.er == b.er and a.ec == b.ec
+end
+
+local function exit_visual()
+  if is_visual() then
+    vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
+  end
+end
+
+-- Returns sorted unique normal-mode cursor positions { row, col } (0-based)
+-- and the 1-based index of the primary cursor.
+local function get_normal_cursors()
+  local cur = vim.api.nvim_win_get_cursor(0)
+  local prow, pcol = cur[1] - 1, cur[2]
+  local last = vim.api.nvim_buf_line_count(0)
+  local pts = { { row = prow, col = pcol } }
+  local seen = { [prow .. ":" .. pcol] = true }
+
+  for _, m in ipairs(vim.api.nvim_buf_get_extmarks(0, MC_NS, 0, -1, {})) do
+    local r, c = m[2], m[3]
+    local key = r .. ":" .. c
+    if r < last and not seen[key] then
+      seen[key] = true
+      pts[#pts + 1] = { row = r, col = c }
+    end
+  end
+
+  table.sort(pts, function(a, b)
+    if a.row ~= b.row then return a.row < b.row end
+    return a.col < b.col
+  end)
+
+  local pidx = 1
+  for i, p in ipairs(pts) do
+    if p.row == prow and p.col == pcol then
+      pidx = i
+      break
+    end
+  end
+  return pts, pidx
+end
+
+local function set_normal_cursors(pts, pidx, follow)
+  vim.api.nvim_buf_clear_namespace(0, MC_NS, 0, -1)
+  if #pts == 0 then return end
+  pidx = math.max(1, math.min(pidx or 1, #pts))
+  local p = pts[pidx]
+  vim.api.nvim_win_set_cursor(0, { p.row + 1, p.col })
+  if #pts > 1 then
+    for i, pt in ipairs(pts) do
+      if i ~= pidx then
+        vim.api.nvim_buf_set_extmark(0, MC_NS, pt.row, pt.col, {})
+      end
+    end
+    if follow then
+      vim.o.follow = true
+    end
+  end
 end
 
 -- Returns sorted visual ranges { sr, sc, er, ec } (0-based, end-exclusive)
@@ -105,80 +171,42 @@ local function get_visual_ranges()
   return ranges, pidx
 end
 
--- Returns sorted unique normal-mode cursor positions { row, col } (0-based)
--- and the 1-based index of the primary cursor.
-local function get_normal_cursors()
-  local cur = vim.api.nvim_win_get_cursor(0)
-  local prow, pcol = cur[1] - 1, cur[2]
-  local last = vim.api.nvim_buf_line_count(0)
-  local pts = { { row = prow, col = pcol } }
-  local seen = { [prow .. ":" .. pcol] = true }
+local function save_spans(ranges)
+  local buf = vim.api.nvim_get_current_buf()
+  span_cache[buf] = {
+    tick = vim.api.nvim_buf_get_changedtick(buf),
+    ranges = vim.deepcopy(ranges),
+  }
+end
 
-  for _, m in ipairs(vim.api.nvim_buf_get_extmarks(0, MC_NS, 0, -1, {})) do
-    local r, c = m[2], m[3]
-    local key = r .. ":" .. c
-    if r < last and not seen[key] then
-      seen[key] = true
-      pts[#pts + 1] = { row = r, col = c }
+local function clear_spans()
+  span_cache[vim.api.nvim_get_current_buf()] = nil
+end
+
+-- Returns cached spans and primary index only if the buffer has not been edited
+-- and every active cursor still sits at the start of its cached span.
+local function get_fresh_spans()
+  local buf = vim.api.nvim_get_current_buf()
+  local entry = span_cache[buf]
+  if not entry or entry.tick ~= vim.api.nvim_buf_get_changedtick(buf) then
+    return nil
+  end
+  local pts, pidx = get_normal_cursors()
+  if #pts ~= #entry.ranges then
+    return nil
+  end
+  for i, pt in ipairs(pts) do
+    local r = entry.ranges[i]
+    if pt.row ~= r.sr or pt.col ~= r.sc then
+      return nil
     end
   end
-
-  table.sort(pts, function(a, b)
-    if a.row ~= b.row then return a.row < b.row end
-    return a.col < b.col
-  end)
-
-  local pidx = 1
-  for i, p in ipairs(pts) do
-    if p.row == prow and p.col == pcol then
-      pidx = i
-      break
-    end
-  end
-  return pts, pidx
+  return entry.ranges, pidx
 end
 
-local function set_normal_cursors(pts, pidx)
-  vim.api.nvim_buf_clear_namespace(0, MC_NS, 0, -1)
-  if #pts == 0 then return end
-  pidx = math.max(1, math.min(pidx or 1, #pts))
-  local p = pts[pidx]
-  vim.api.nvim_win_set_cursor(0, { p.row + 1, p.col })
-  if #pts > 1 then
-    for i, pt in ipairs(pts) do
-      if i ~= pidx then
-        vim.api.nvim_buf_set_extmark(0, MC_NS, pt.row, pt.col, {})
-      end
-    end
-  end
-end
-
-local function exit_visual()
-  if is_visual() then
-    vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
-  end
-end
-
--- Select a single 0-based end-exclusive range in Visual charwise mode.
-local function select_single(r)
-  exit_visual()
-  vim.api.nvim_buf_clear_namespace(0, MC_NS, 0, -1)
-  local end_line = line_text(r.er)
-  local end_col = r.ec
-  if end_col > 0 then
-    -- Step back one UTF-8 character from exclusive end_col.
-    local prefix = end_line:sub(1, end_col)
-    local chars = vim.fn.strchars(prefix)
-    end_col = chars > 0 and #vim.fn.strcharpart(prefix, 0, chars - 1) or 0
-  end
-  vim.api.nvim_win_set_cursor(0, { r.sr + 1, r.sc })
-  vim.api.nvim_feedkeys("v", "nx", false)
-  vim.api.nvim_win_set_cursor(0, { r.er + 1, end_col })
-end
-
--- Hydrate arbitrary 0-based end-exclusive ranges into live native Visual multi-selections
--- with follow mode enabled, keeping `@/` and search highlight untouched.
-local function set_selections(ranges, primary_idx)
+-- Place Normal-mode cursors at the start of each range (with follow mode on),
+-- cache the exact spans, and populate per-cursor `gv` via `zqn` without entering Visual.
+local function set_cursors_from_ranges(ranges, primary_idx, populate_gv)
   local valid = {}
   local mapped_primary = 1
   for i, r in ipairs(ranges) do
@@ -191,46 +219,60 @@ local function set_selections(ranges, primary_idx)
   end
 
   if #valid == 0 then
-    vim.api.nvim_echo({ { "No selections" } }, false, {})
+    vim.api.nvim_echo({ { "No matches" } }, false, {})
     return
   end
 
-  if #valid == 1 then
-    select_single(valid[1])
-    return
-  end
-
+  sort_ranges(valid)
   exit_visual()
   vim.api.nvim_buf_clear_namespace(0, MC_NS, 0, -1)
 
-  local parts = {}
-  for _, r in ipairs(valid) do
-    parts[#parts + 1] = string.format(
-      [[\%%%dl\%%%dc\_.\{-}\%%%dl\%%%dc]],
-      r.sr + 1, r.sc + 1, r.er + 1, r.ec + 1
-    )
+  if #valid == 1 then
+    local r = valid[1]
+    vim.api.nvim_win_set_cursor(0, { r.sr + 1, r.sc })
+    save_spans(valid)
+    return
   end
 
-  local saved_reg = vim.fn.getreg("/")
-  local saved_type = vim.fn.getregtype("/")
-  local saved_hl = vim.v.hlsearch
-  local saved_ws = vim.o.wrapscan
-
-  vim.o.wrapscan = true
-  vim.fn.setreg("/", table.concat(parts, [[\|]]))
-
-  local target = valid[mapped_primary]
-  vim.api.nvim_win_set_cursor(0, { target.sr + 1, target.sc })
-
-  vim.api.nvim_feedkeys(vim.keycode("zqn1q=gv"), "nt", false)
-  vim.schedule(function()
-    vim.fn.setreg("/", saved_reg, saved_type)
-    vim.o.wrapscan = saved_ws
-    if saved_hl == 0 then
-      vim.cmd.nohlsearch()
+  if populate_gv then
+    local parts = {}
+    for _, r in ipairs(valid) do
+      parts[#parts + 1] = string.format(
+        [[\%%%dl\%%%dc\_.\{-}\%%%dl\%%%dc]],
+        r.sr + 1, r.sc + 1, r.er + 1, r.ec + 1
+      )
     end
-    vim.api.nvim_echo({}, false, {})
-  end)
+
+    local saved_reg = vim.fn.getreg("/")
+    local saved_type = vim.fn.getregtype("/")
+    local saved_hl = vim.v.hlsearch
+    local saved_ws = vim.o.wrapscan
+
+    vim.o.wrapscan = true
+    vim.fn.setreg("/", table.concat(parts, [[\|]]))
+
+    local target = valid[mapped_primary]
+    vim.api.nvim_win_set_cursor(0, { target.sr + 1, target.sc })
+    save_spans(valid)
+
+    vim.api.nvim_feedkeys(vim.keycode("zqn1q="), "nt", false)
+    vim.schedule(function()
+      vim.fn.setreg("/", saved_reg, saved_type)
+      vim.o.wrapscan = saved_ws
+      if saved_hl == 0 then
+        vim.cmd.nohlsearch()
+      end
+      vim.api.nvim_echo({}, false, {})
+    end)
+    return
+  end
+
+  local pts = {}
+  for _, r in ipairs(valid) do
+    pts[#pts + 1] = { row = r.sr, col = r.sc }
+  end
+  set_normal_cursors(pts, mapped_primary, true)
+  save_spans(valid)
 end
 
 local function prompt_regex(prompt)
@@ -247,7 +289,7 @@ local function offset_to_pos(sr, sc, lines, offset)
     if rem <= #l then
       return sr + i - 1, (i == 1 and sc or 0) + rem
     end
-    rem = rem - #l - 1 -- +1 for "\n"
+    rem = rem - #l - 1
   end
   local last = #lines
   return sr + last - 1, (last == 1 and sc or 0) + #lines[last]
@@ -271,7 +313,25 @@ local function find_matches_in_text(text, pat)
   return matches
 end
 
--- 1. Select regex matches inside current Visual selection(s).
+-- Find word range (`\k\+`) containing (row0, col0), or nil if cursor is not on a keyword char.
+local function word_range_at(row0, col0)
+  local l = line_text(row0)
+  if col0 >= #l then return nil end
+  local pos = 0
+  while pos < #l do
+    local res = vim.fn.matchstrpos(l, [[\k\+]], pos)
+    local s, e = res[2], res[3]
+    if s == -1 then return nil end
+    if col0 >= s and col0 < e then
+      return { sr = row0, sc = s, er = row0, ec = e }
+    end
+    if s > col0 then return nil end
+    pos = e
+  end
+  return nil
+end
+
+-- 1. Visual `s`: select regex matches inside current Visual selection(s) -> Normal cursors.
 function M.select_regex_visual()
   local ranges = get_visual_ranges()
   local pat = prompt_regex("Select regex: ")
@@ -299,55 +359,55 @@ function M.select_regex_visual()
     vim.api.nvim_echo({ { "No matches: " .. pat } }, false, {})
     return
   end
-  set_selections(found, 1)
+  set_cursors_from_ranges(found, 1, true)
 end
 
--- 2. Select regex matches across whole buffer (Normal <M-s>), landing in Visual + follow.
+-- 2. Normal `<M-s>`: select regex matches across whole buffer -> Normal cursors + follow + `gv`.
 function M.select_regex_buffer()
   local pat = prompt_regex("Select regex: ")
   if not pat then return end
 
-  local orig_cur = vim.api.nvim_win_get_cursor(0)
-  vim.api.nvim_win_set_cursor(0, { 1, 0 })
-  local ok, first = pcall(vim.fn.searchpos, pat, "cnw")
+  local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+  local text = table.concat(lines, "\n")
+  local ok, matches = pcall(find_matches_in_text, text, pat)
   if not ok then
-    vim.api.nvim_win_set_cursor(0, orig_cur)
     vim.api.nvim_echo({ { "Invalid regex: " .. pat, "ErrorMsg" } }, false, {})
     return
   end
-  if first[1] == 0 then
-    vim.api.nvim_win_set_cursor(0, orig_cur)
+
+  local found = {}
+  for _, m in ipairs(matches) do
+    if m.e > m.s then
+      local msr, msc = offset_to_pos(0, 0, lines, m.s)
+      local mer, mec = offset_to_pos(0, 0, lines, m.e)
+      found[#found + 1] = { sr = msr, sc = msc, er = mer, ec = mec }
+    end
+  end
+
+  if #found == 0 then
     vim.api.nvim_echo({ { "No matches: " .. pat } }, false, {})
     return
   end
 
   vim.api.nvim_buf_clear_namespace(0, MC_NS, 0, -1)
-  vim.api.nvim_win_set_cursor(0, { first[1], first[2] - 1 })
-  local second = vim.fn.searchpos(pat, "nW")
-  if second[1] == 0 then
-    -- Only a single match in the buffer: select it cleanly (supports multiline).
-    local endpos = vim.fn.searchpos(pat, "cenW")
-    local er, ec0 = endpos[1] - 1, endpos[2] - 1
-    local el = line_text(er)
-    select_single({
-      sr = first[1] - 1,
-      sc = first[2] - 1,
-      er = er,
-      ec = math.min(#el, ec0 + char_byte_len(el, ec0)),
-    })
+  save_spans(found)
+
+  if #found == 1 then
+    vim.api.nvim_win_set_cursor(0, { found[1].sr + 1, found[1].sc })
     return
   end
 
   local saved_ws = vim.o.wrapscan
   vim.o.wrapscan = true
   vim.fn.setreg("/", pat)
-  vim.api.nvim_feedkeys(vim.keycode("zqn1q=gv"), "nt", false)
+  vim.api.nvim_win_set_cursor(0, { found[1].sr + 1, found[1].sc })
+  vim.api.nvim_feedkeys(vim.keycode("zqn1q="), "nt", false)
   vim.schedule(function()
     vim.o.wrapscan = saved_ws
   end)
 end
 
--- 3. Split Visual selection(s) on regex delimiter (Visual S).
+-- 3. Visual `S`: split selection(s) on regex delimiter -> Normal cursors + follow + `gv`.
 function M.split_regex_visual()
   local ranges = get_visual_ranges()
   local pat = prompt_regex("Split regex: ")
@@ -382,16 +442,23 @@ function M.split_regex_visual()
     vim.api.nvim_echo({ { "Nothing left after split" } }, false, {})
     return
   end
-  set_selections(pieces, 1)
+  set_cursors_from_ranges(pieces, 1, true)
 end
 
--- 4. Keep (keep=true) or drop (keep=false) cursors/selections matching regex.
+-- 4. `<M-k>` / `<M-K>`: keep or drop cursors matching regex.
+--    Tests each span's text if spans are fresh (or in Visual), otherwise each cursor's line.
 function M.filter_regex(keep)
   local pat = prompt_regex(keep and "Keep regex: " or "Drop regex: ")
   if not pat then return end
 
+  local ranges, pidx
   if is_visual() then
-    local ranges, pidx = get_visual_ranges()
+    ranges, pidx = get_visual_ranges()
+  else
+    ranges, pidx = get_fresh_spans()
+  end
+
+  if ranges then
     local kept = {}
     local new_pidx = 1
     for i, r in ipairs(ranges) do
@@ -407,37 +474,63 @@ function M.filter_regex(keep)
       end
     end
     if #kept == 0 then
-      vim.api.nvim_echo({ { "No selections matched filter" } }, false, {})
-      return
-    end
-    set_selections(kept, new_pidx)
-  else
-    local pts, pidx = get_normal_cursors()
-    local kept = {}
-    local new_pidx = 1
-    for i, pt in ipairs(pts) do
-      local ok, idx = pcall(vim.fn.match, line_text(pt.row), pat)
-      if not ok then
-        vim.api.nvim_echo({ { "Invalid regex: " .. pat, "ErrorMsg" } }, false, {})
-        return
-      end
-      if (idx ~= -1) == keep then
-        kept[#kept + 1] = pt
-        if i == pidx then new_pidx = #kept end
-      end
-    end
-    if #kept == 0 then
       vim.api.nvim_echo({ { "No cursors matched filter" } }, false, {})
       return
     end
-    set_normal_cursors(kept, new_pidx)
+    set_cursors_from_ranges(kept, new_pidx, true)
+    return
   end
+
+  local pts, cur_pidx = get_normal_cursors()
+  local kept = {}
+  local new_pidx = 1
+  for i, pt in ipairs(pts) do
+    local ok, idx = pcall(vim.fn.match, line_text(pt.row), pat)
+    if not ok then
+      vim.api.nvim_echo({ { "Invalid regex: " .. pat, "ErrorMsg" } }, false, {})
+      return
+    end
+    if (idx ~= -1) == keep then
+      kept[#kept + 1] = pt
+      if i == cur_pidx then new_pidx = #kept end
+    end
+  end
+  if #kept == 0 then
+    vim.api.nvim_echo({ { "No cursors matched filter" } }, false, {})
+    return
+  end
+  clear_spans()
+  set_normal_cursors(kept, new_pidx, vim.o.follow)
 end
 
--- 5. Rotate selection contents forward (dir=1, <M-)>) or backward (dir=-1, <M-(>).
+-- 5. `<M-(>` / `<M-)>`: rotate text contents left (dir=-1) or right (dir=1).
+--    Works in Visual mode (selected ranges) AND Normal mode (fresh spans from s/S/<M-s>,
+--    or the word under each cursor when placed manually), landing cleanly in Normal mode
+--    with updated spans cached so repeated taps keep cycling.
 function M.rotate_contents(dir)
-  if not is_visual() then return end
-  local ranges, pidx = get_visual_ranges()
+  local ranges, pidx
+  local from_visual = is_visual()
+
+  if from_visual then
+    ranges, pidx = get_visual_ranges()
+  else
+    ranges, pidx = get_fresh_spans()
+    if not ranges then
+      if not is_active() then return end
+      local pts
+      pts, pidx = get_normal_cursors()
+      ranges = {}
+      for _, pt in ipairs(pts) do
+        local wr = word_range_at(pt.row, pt.col)
+        if not wr then
+          vim.api.nvim_echo({ { "Select text or place cursors on words to rotate" } }, false, {})
+          return
+        end
+        ranges[#ranges + 1] = wr
+      end
+    end
+  end
+
   local n = #ranges
   if n < 2 then return end
 
@@ -452,7 +545,6 @@ function M.rotate_contents(dir)
 
   local rotated = {}
   for i = 1, n do
-    -- dir = 1: [A, B, C] -> [C, A, B]; dir = -1: [A, B, C] -> [B, C, A]
     local src = ((i - 1 - shift) % n) + 1
     rotated[i] = texts[src]
   end
@@ -479,64 +571,30 @@ function M.rotate_contents(dir)
     prev_orig_er = o.er
   end
 
-  exit_visual()
+  if from_visual then
+    exit_visual()
+  end
   vim.api.nvim_buf_clear_namespace(0, MC_NS, 0, -1)
 
-  -- Apply bottom-to-top so earlier offsets remain valid in one undo block.
+  -- Apply bottom-to-top in one undo block.
   for i = n, 1, -1 do
     local o = ranges[i]
     vim.api.nvim_buf_set_text(0, o.sr, o.sc, o.er, o.ec, rotated[i])
   end
 
-  set_selections(new_ranges, pidx)
+  -- Place cursors at each rotated chunk's start in Normal mode, keeping spans cached
+  -- so pressing <M-)> / <M-(> again cycles immediately.
+  set_cursors_from_ranges(new_ranges, pidx, true)
 end
 
--- 6. Add cursor down (dir=1, <M-c>) or up (dir=-1, <M-C>) at same column, skipping shorter lines.
+-- 6. `<M-c>` / `<M-C>`: add cursor down (dir=1) or up (dir=-1) at same column, skipping shorter lines.
 function M.add_cursor_vertical(dir)
+  if is_visual() then
+    exit_visual()
+  end
+  clear_spans()
   local count = vim.v.count1
   local last = vim.api.nvim_buf_line_count(0)
-
-  if is_visual() then
-    local ranges, pidx = get_visual_ranges()
-    local cur = ranges[pidx]
-    local width_lines = cur.er - cur.sr
-    local added = vim.deepcopy(ranges)
-    local r = cur.sr
-    local target_idx = pidx
-
-    for _ = 1, count do
-      local candidate = r + dir
-      while candidate >= 0 and candidate + width_lines < last do
-        local start_l = line_text(candidate)
-        local end_l = line_text(candidate + width_lines)
-        local fits_start = cur.sc == 0 or cur.sc < #start_l
-        local fits_end = cur.ec <= #end_l and (width_lines > 0 or cur.ec > cur.sc)
-        if fits_start and fits_end then
-          local nr = { sr = candidate, sc = cur.sc, er = candidate + width_lines, ec = cur.ec }
-          local dup = false
-          for _, ex in ipairs(added) do
-            if range_eq(ex, nr) then dup = true; break end
-          end
-          if not dup then
-            added[#added + 1] = nr
-            r = candidate
-            break
-          end
-        end
-        candidate = candidate + dir
-      end
-    end
-
-    if #added == #ranges then return end
-    local last_added = added[#added]
-    sort_ranges(added)
-    for i, x in ipairs(added) do
-      if range_eq(x, last_added) then target_idx = i; break end
-    end
-    set_selections(added, target_idx)
-    return
-  end
-
   local cur = vim.api.nvim_win_get_cursor(0)
   local row, col = cur[1] - 1, cur[2]
   local moved = false
@@ -561,20 +619,10 @@ function M.add_cursor_vertical(dir)
   end
 end
 
--- 7. Rotate primary cursor forward (dir=1, `)`) or backward (dir=-1, `(`).
+-- 7. `(` / `)`: rotate primary cursor backward (dir=-1) or forward (dir=1).
+--    Falls back to native Vim sentence motion when multicursors are inactive.
 function M.rotate_primary(dir)
   local count = vim.v.count1
-  if is_visual() then
-    local ranges, pidx = get_visual_ranges()
-    if #ranges < 2 then
-      vim.api.nvim_feedkeys(tostring(count) .. (dir > 0 and ")" or "("), "nt", false)
-      return
-    end
-    local next_idx = ((pidx - 1 + dir * count) % #ranges) + 1
-    set_selections(ranges, next_idx)
-    return
-  end
-
   if not is_active() then
     vim.api.nvim_feedkeys(tostring(count) .. (dir > 0 and ")" or "("), "nt", false)
     return
@@ -583,47 +631,41 @@ function M.rotate_primary(dir)
   local pts, pidx = get_normal_cursors()
   if #pts < 2 then return end
   local next_idx = ((pidx - 1 + dir * count) % #pts) + 1
-  set_normal_cursors(pts, next_idx)
+  set_normal_cursors(pts, next_idx, vim.o.follow)
 end
 
--- 8. Drop primary cursor and move focus to the next cursor (<M-x> / <M-,>).
+-- 8. `<M-x>` / `<M-,>`: drop primary cursor and move focus to the next cursor.
 function M.drop_primary()
-  if is_visual() then
-    local ranges, pidx = get_visual_ranges()
-    if #ranges < 2 then return end
-    table.remove(ranges, pidx)
-    local next_idx = pidx <= #ranges and pidx or 1
-    set_selections(ranges, next_idx)
-    return
-  end
-
   if not is_active() then return end
+  local spans = get_fresh_spans()
   local pts, pidx = get_normal_cursors()
   if #pts < 2 then return end
+
   table.remove(pts, pidx)
   local next_idx = pidx <= #pts and pidx or 1
-  set_normal_cursors(pts, next_idx)
+  set_normal_cursors(pts, next_idx, vim.o.follow)
+
+  if spans then
+    table.remove(spans, pidx)
+    save_spans(spans)
+  end
 end
 
--- 9. Align cursors vertically (multi-column aware, <M-a>).
+-- 9. `<M-a>`: align cursors vertically (multi-column & UTF-8 aware).
 function M.align()
-  local visual = is_visual()
-  local items, pidx
-
-  if visual then
-    items, pidx = get_visual_ranges()
-    if #items < 2 then return end
-  else
-    if not is_active() then return end
-    items, pidx = get_normal_cursors()
-    if #items < 2 then return end
+  if is_visual() then
+    exit_visual()
   end
+  if not is_active() then return end
 
-  -- Group item indices by starting row, preserving left-to-right column order.
+  local spans = get_fresh_spans()
+  local items, pidx = get_normal_cursors()
+  if #items < 2 then return end
+
   local rows_order = {}
   local by_row = {}
   for i, it in ipairs(items) do
-    local r = visual and it.sr or it.row
+    local r = it.row
     if not by_row[r] then
       by_row[r] = {}
       rows_order[#rows_order + 1] = r
@@ -636,14 +678,13 @@ function M.align()
     if #by_row[r] > max_cols then max_cols = #by_row[r] end
   end
 
-  -- Snapshot mutable lines so we compute multi-column padding accurately before writing.
   local buf_lines = {}
   for _, r in ipairs(rows_order) do
     buf_lines[r] = line_text(r)
   end
 
-  -- Track current byte column of each item as earlier columns insert spaces.
   local updated = vim.deepcopy(items)
+  local updated_spans = spans and vim.deepcopy(spans) or nil
 
   for k = 1, max_cols do
     local target_vcol = 0
@@ -651,7 +692,7 @@ function M.align()
     for _, r in ipairs(rows_order) do
       local idx = by_row[r][k]
       if idx then
-        local c = visual and updated[idx].sc or updated[idx].col
+        local c = updated[idx].col
         local vc = vim.fn.strdisplaywidth(buf_lines[r]:sub(1, c))
         vcols[r] = vc
         if vc > target_vcol then target_vcol = vc end
@@ -663,19 +704,17 @@ function M.align()
       if idx then
         local pad = target_vcol - vcols[r]
         if pad > 0 then
-          local c = visual and updated[idx].sc or updated[idx].col
+          local c = updated[idx].col
           local spaces = string.rep(" ", pad)
           buf_lines[r] = buf_lines[r]:sub(1, c) .. spaces .. buf_lines[r]:sub(c + 1)
-          -- Shift this item and all later items on the same row.
           for j = k, #by_row[r] do
             local jidx = by_row[r][j]
-            if visual then
-              updated[jidx].sc = updated[jidx].sc + pad
-              if updated[jidx].er == r then
-                updated[jidx].ec = updated[jidx].ec + pad
+            updated[jidx].col = updated[jidx].col + pad
+            if updated_spans then
+              updated_spans[jidx].sc = updated_spans[jidx].sc + pad
+              if updated_spans[jidx].er == r then
+                updated_spans[jidx].ec = updated_spans[jidx].ec + pad
               end
-            else
-              updated[jidx].col = updated[jidx].col + pad
             end
           end
         end
@@ -683,19 +722,14 @@ function M.align()
     end
   end
 
-  if visual then
-    exit_visual()
-  end
   vim.api.nvim_buf_clear_namespace(0, MC_NS, 0, -1)
-
   for _, r in ipairs(rows_order) do
     vim.api.nvim_buf_set_lines(0, r, r + 1, false, { buf_lines[r] })
   end
 
-  if visual then
-    set_selections(updated, pidx)
-  else
-    set_normal_cursors(updated, pidx)
+  set_normal_cursors(updated, pidx, vim.o.follow)
+  if updated_spans then
+    save_spans(updated_spans)
   end
 end
 
@@ -711,14 +745,14 @@ function M.setup()
   map({ "n", "x" }, "<M-c>", function() M.add_cursor_vertical(1) end, { desc = "Multicursor: add cursor down" })
   map({ "n", "x" }, "<M-C>", function() M.add_cursor_vertical(-1) end, { desc = "Multicursor: add cursor up" })
 
-  map({ "n", "x" }, "(", function() M.rotate_primary(-1) end, { desc = "Multicursor: previous cursor" })
-  map({ "n", "x" }, ")", function() M.rotate_primary(1) end, { desc = "Multicursor: next cursor" })
-  map("x", "<M-(>", function() M.rotate_contents(-1) end, { desc = "Multicursor: rotate contents left" })
-  map("x", "<M-)>", function() M.rotate_contents(1) end, { desc = "Multicursor: rotate contents right" })
+  map("n", "(", function() M.rotate_primary(-1) end, { desc = "Multicursor: previous cursor" })
+  map("n", ")", function() M.rotate_primary(1) end, { desc = "Multicursor: next cursor" })
 
-  map({ "n", "x" }, "<M-x>", M.drop_primary, { desc = "Multicursor: drop primary cursor" })
-  map({ "n", "x" }, "<M-,>", M.drop_primary, { desc = "Multicursor: drop primary cursor" })
+  -- Bind standard and Ghostty/Kitty CSI-u shifted Alt-paren variants.
+  map({ "n", "x" }, { "<M-(>", "<M-S-(>", "<M-S-9>" }, function() M.rotate_contents(-1) end, { desc = "Multicursor: rotate contents left" })
+  map({ "n", "x" }, { "<M-)>", "<M-S-)>", "<M-S-0>" }, function() M.rotate_contents(1) end, { desc = "Multicursor: rotate contents right" })
 
+  map("n", { "<M-x>", "<M-,>" }, M.drop_primary, { desc = "Multicursor: drop primary cursor" })
   map({ "n", "x" }, "<M-a>", M.align, { desc = "Multicursor: align cursors" })
 end
 
