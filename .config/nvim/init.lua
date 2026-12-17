@@ -27,6 +27,7 @@ o.langmap = "ёйцукенгшщзхъфывапролджэячсмитьбю;
 -- Built-ins
 require("vim._core.ui2").enable()
 vim.cmd.packadd("nvim.undotree")
+require("multicursor").setup()
 
 -- Plugins (vim.pack, built in)
 vim.pack.add({
@@ -42,7 +43,7 @@ require("fzf-lua").setup({
 -- Autocmds
 local au = function(ev, fn) vim.api.nvim_create_autocmd(ev, { callback = fn }) end
 
-au("TextYankPost", function() vim.hl.on_yank({ timeout = 180 }) end)
+au("TextYankPost", function() vim.hl.hl_op({ timeout = 180 }) end)
 
 au("FocusLost", function() vim.cmd("silent! wall") end)
 
@@ -86,7 +87,7 @@ map("n", "<leader>f", "<cmd>FzfLua files<CR>")
 map("n", "<leader>F", function() require("fzf-lua").files({ cwd = file_dir() }) end)
 map("n", "<leader>/", "<cmd>FzfLua live_grep<CR>")
 map("n", "<leader>b", "<cmd>FzfLua buffers<CR>")
-map("n", "<leader>y", function() yazi(vim.uv.cwd()) end)
+map("n", "<leader>e", function() yazi(vim.uv.cwd()) end)
 map("n", "<leader>.", function() yazi(file_dir()) end)
 map("n", "<leader>u", "<cmd>Undotree<CR>")
 map("n", "<Tab>", "<cmd>bnext<CR>")
@@ -94,4 +95,5 @@ map("n", "<S-Tab>", "<cmd>bprevious<CR>")
 map("n", "<leader><Tab>", "<cmd>bdelete<CR>")
 map({ "n", "v" }, "j", "v:count == 0 ? 'gj' : 'j'", { expr = true })
 map({ "n", "v" }, "k", "v:count == 0 ? 'gk' : 'k'", { expr = true })
-for _, k in ipairs({ "h", "j", "k", "l" }) do map("n", "<C-" .. k .. ">", "<C-w>" .. k) end
+map("n", "<C-q>", "@q")
+map("x", "<C-q>", ":normal! @q<CR>", { silent = true })
