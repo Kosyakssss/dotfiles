@@ -20,6 +20,7 @@ local M = {}
 
 local MC_NS = vim.api.nvim_create_namespace("nvim.multicursor")
 local VIS_NS = vim.api.nvim_create_namespace("nvim.multicursor.visual")
+local PREVIEW_NS = vim.api.nvim_create_namespace("multicursor.preview")
 
 -- Per-buffer cache of exact spans from s / S / <M-s> / rotate so Normal-mode
 -- rotate and same-line filter work without keeping you trapped in Visual mode.
@@ -275,8 +276,42 @@ local function set_cursors_from_ranges(ranges, primary_idx, populate_gv)
   save_spans(valid)
 end
 
-local function prompt_regex(prompt)
+local function highlight_ranges(ranges, hl_first, hl_rest)
+  local buf = vim.api.nvim_get_current_buf()
+  for i, r in ipairs(ranges) do
+    if r.er > r.sr or r.ec > r.sc then
+      vim.api.nvim_buf_set_extmark(buf, PREVIEW_NS, r.sr, r.sc, {
+        end_row = r.er,
+        end_col = r.ec,
+        hl_group = (i == 1 and hl_first) or hl_rest or hl_first,
+        priority = 4200,
+      })
+    end
+  end
+end
+
+local function prompt_regex(prompt, preview_fn)
+  local buf = vim.api.nvim_get_current_buf()
+  local aug = vim.api.nvim_create_augroup("MulticursorPreview", { clear = true })
+
+  if preview_fn then
+    vim.api.nvim_create_autocmd("CmdlineChanged", {
+      group = aug,
+      pattern = "@",
+      callback = function()
+        vim.api.nvim_buf_clear_namespace(buf, PREVIEW_NS, 0, -1)
+        local pat = vim.fn.getcmdline()
+        if pat ~= "" then
+          pcall(preview_fn, pat)
+        end
+        vim.cmd.redraw()
+      end,
+    })
+  end
+
   local ok, pat = pcall(vim.fn.input, prompt)
+  vim.api.nvim_del_augroup_by_id(aug)
+  vim.api.nvim_buf_clear_namespace(buf, PREVIEW_NS, 0, -1)
   if not ok or pat == "" then return nil end
   return pat
 end
@@ -331,21 +366,12 @@ local function word_range_at(row0, col0)
   return nil
 end
 
--- 1. Visual `s`: select regex matches inside current Visual selection(s) -> Normal cursors.
-function M.select_regex_visual()
-  local ranges = get_visual_ranges()
-  local pat = prompt_regex("Select regex: ")
-  if not pat then return end
-
+local function match_ranges_in_ranges(ranges, pat)
   local found = {}
   for _, r in ipairs(ranges) do
     local lines = vim.api.nvim_buf_get_text(0, r.sr, r.sc, r.er, r.ec, {})
     local text = table.concat(lines, "\n")
-    local ok, matches = pcall(find_matches_in_text, text, pat)
-    if not ok then
-      vim.api.nvim_echo({ { "Invalid regex: " .. pat, "ErrorMsg" } }, false, {})
-      return
-    end
+    local matches = find_matches_in_text(text, pat)
     for _, m in ipairs(matches) do
       if m.e > m.s then
         local msr, msc = offset_to_pos(r.sr, r.sc, lines, m.s)
@@ -353,6 +379,51 @@ function M.select_regex_visual()
         found[#found + 1] = { sr = msr, sc = msc, er = mer, ec = mec }
       end
     end
+  end
+  return found
+end
+
+local function split_ranges_in_ranges(ranges, pat)
+  local pieces, delims = {}, {}
+  for _, r in ipairs(ranges) do
+    local lines = vim.api.nvim_buf_get_text(0, r.sr, r.sc, r.er, r.ec, {})
+    local text = table.concat(lines, "\n")
+    local matches = find_matches_in_text(text, pat)
+    local prev = 0
+    for _, m in ipairs(matches) do
+      if m.s > prev then
+        local psr, psc = offset_to_pos(r.sr, r.sc, lines, prev)
+        local per, pec = offset_to_pos(r.sr, r.sc, lines, m.s)
+        pieces[#pieces + 1] = { sr = psr, sc = psc, er = per, ec = pec }
+      end
+      if m.e > m.s then
+        local dsr, dsc = offset_to_pos(r.sr, r.sc, lines, m.s)
+        local der, dec = offset_to_pos(r.sr, r.sc, lines, m.e)
+        delims[#delims + 1] = { sr = dsr, sc = dsc, er = der, ec = dec }
+      end
+      prev = m.e
+    end
+    if prev < #text then
+      local psr, psc = offset_to_pos(r.sr, r.sc, lines, prev)
+      local per, pec = offset_to_pos(r.sr, r.sc, lines, #text)
+      pieces[#pieces + 1] = { sr = psr, sc = psc, er = per, ec = pec }
+    end
+  end
+  return pieces, delims
+end
+
+-- 1. Visual `s`: select regex matches inside current Visual selection(s) -> Normal cursors.
+function M.select_regex_visual()
+  local ranges = get_visual_ranges()
+  local pat = prompt_regex("Select regex: ", function(p)
+    highlight_ranges(match_ranges_in_ranges(ranges, p), "IncSearch", "Search")
+  end)
+  if not pat then return end
+
+  local ok, found = pcall(match_ranges_in_ranges, ranges, pat)
+  if not ok then
+    vim.api.nvim_echo({ { "Invalid regex: " .. pat, "ErrorMsg" } }, false, {})
+    return
   end
 
   if #found == 0 then
@@ -364,7 +435,22 @@ end
 
 -- 2. Normal `<M-s>`: select regex matches across whole buffer -> Normal cursors + follow + `gv`.
 function M.select_regex_buffer()
-  local pat = prompt_regex("Select regex: ")
+  local top = vim.fn.line("w0") - 1
+  local bot = vim.fn.line("w$") - 1
+  local vis_lines = vim.api.nvim_buf_get_lines(0, top, bot + 1, false)
+  local vis_text = table.concat(vis_lines, "\n")
+
+  local pat = prompt_regex("Select regex: ", function(p)
+    local found = {}
+    for _, m in ipairs(find_matches_in_text(vis_text, p)) do
+      if m.e > m.s then
+        local msr, msc = offset_to_pos(top, 0, vis_lines, m.s)
+        local mer, mec = offset_to_pos(top, 0, vis_lines, m.e)
+        found[#found + 1] = { sr = msr, sc = msc, er = mer, ec = mec }
+      end
+    end
+    highlight_ranges(found, "IncSearch", "Search")
+  end)
   if not pat then return end
 
   local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
@@ -410,32 +496,17 @@ end
 -- 3. Visual `S`: split selection(s) on regex delimiter -> Normal cursors + follow + `gv`.
 function M.split_regex_visual()
   local ranges = get_visual_ranges()
-  local pat = prompt_regex("Split regex: ")
+  local pat = prompt_regex("Split regex: ", function(p)
+    local pieces, delims = split_ranges_in_ranges(ranges, p)
+    highlight_ranges(pieces, "IncSearch", "Search")
+    highlight_ranges(delims, "DiffDelete", "DiffDelete")
+  end)
   if not pat then return end
 
-  local pieces = {}
-  for _, r in ipairs(ranges) do
-    local lines = vim.api.nvim_buf_get_text(0, r.sr, r.sc, r.er, r.ec, {})
-    local text = table.concat(lines, "\n")
-    local ok, matches = pcall(find_matches_in_text, text, pat)
-    if not ok then
-      vim.api.nvim_echo({ { "Invalid regex: " .. pat, "ErrorMsg" } }, false, {})
-      return
-    end
-    local prev = 0
-    for _, m in ipairs(matches) do
-      if m.s > prev then
-        local psr, psc = offset_to_pos(r.sr, r.sc, lines, prev)
-        local per, pec = offset_to_pos(r.sr, r.sc, lines, m.s)
-        pieces[#pieces + 1] = { sr = psr, sc = psc, er = per, ec = pec }
-      end
-      prev = m.e
-    end
-    if prev < #text then
-      local psr, psc = offset_to_pos(r.sr, r.sc, lines, prev)
-      local per, pec = offset_to_pos(r.sr, r.sc, lines, #text)
-      pieces[#pieces + 1] = { sr = psr, sc = psc, er = per, ec = pec }
-    end
+  local ok, pieces = pcall(split_ranges_in_ranges, ranges, pat)
+  if not ok then
+    vim.api.nvim_echo({ { "Invalid regex: " .. pat, "ErrorMsg" } }, false, {})
+    return
   end
 
   if #pieces == 0 then
@@ -448,15 +519,43 @@ end
 -- 4. `<M-k>` / `<M-K>`: keep or drop cursors matching regex.
 --    Tests each span's text if spans are fresh (or in Visual), otherwise each cursor's line.
 function M.filter_regex(keep)
-  local pat = prompt_regex(keep and "Keep regex: " or "Drop regex: ")
-  if not pat then return end
-
   local ranges, pidx
+  local pts, cur_pidx
   if is_visual() then
     ranges, pidx = get_visual_ranges()
   else
     ranges, pidx = get_fresh_spans()
+    if not ranges then
+      pts, cur_pidx = get_normal_cursors()
+    end
   end
+
+  local pat = prompt_regex(keep and "Keep regex: " or "Drop regex: ", function(p)
+    local kept_hl, drop_hl = {}, {}
+    if ranges then
+      for _, r in ipairs(ranges) do
+        local txt = table.concat(vim.api.nvim_buf_get_text(0, r.sr, r.sc, r.er, r.ec, {}), "\n")
+        if (vim.fn.match(txt, p) ~= -1) == keep then
+          kept_hl[#kept_hl + 1] = r
+        else
+          drop_hl[#drop_hl + 1] = r
+        end
+      end
+    else
+      for _, pt in ipairs(pts) do
+        local l = line_text(pt.row)
+        local r = { sr = pt.row, sc = 0, er = pt.row, ec = #l }
+        if (vim.fn.match(l, p) ~= -1) == keep then
+          kept_hl[#kept_hl + 1] = r
+        else
+          drop_hl[#drop_hl + 1] = r
+        end
+      end
+    end
+    highlight_ranges(kept_hl, "IncSearch", "Search")
+    highlight_ranges(drop_hl, "DiffDelete", "DiffDelete")
+  end)
+  if not pat then return end
 
   if ranges then
     local kept = {}
@@ -481,7 +580,6 @@ function M.filter_regex(keep)
     return
   end
 
-  local pts, cur_pidx = get_normal_cursors()
   local kept = {}
   local new_pidx = 1
   for i, pt in ipairs(pts) do
