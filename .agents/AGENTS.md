@@ -37,7 +37,7 @@ Parallel sessions on this machine are all you, and may all write memories. A sub
 # User environment
 
 - Interactive and login shell: Fish
-- Version control: JJ (Jujutsu) colocated with Git. For every operation that can be done with jj, use jj. Never turn a repo that is not mine into a jj repo.
+- Version control: JJ (Jujutsu) colocated with Git. For every operation that can be done with jj, use jj (including jj workspaces, but they all need to preserve colocation). Never turn a repo that is not mine into a jj repo.
 - Main chromium browser on this machine: Helium
 - Notes: `~/Notes`
 - Everything related to code: `~/Code/`
