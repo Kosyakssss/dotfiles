@@ -1,6 +1,6 @@
 [theme]
-dark = "flx-c-d"
-light = "flx-c-l"
+dark = "flexoki_dark"
+light = "flexoki_light"
 
 [editor]
 true-color = true
