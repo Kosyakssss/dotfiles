@@ -11,6 +11,7 @@ brew update && brew upgrade --yes
 bun upgrade
 bun update -g
 bun pm untrusted -g
+bunx skills update -g -y
 rustup update
 uv python upgrade
 curl -fsSL https://cua.ai/driver/install.sh | bash

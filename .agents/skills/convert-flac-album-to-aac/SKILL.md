@@ -6,28 +6,23 @@ disable-model-invocation: true
 
 # Convert a FLAC album to AAC
 
-Convert a lossless album into `${HOME}/Music AAC` without changing or deleting the source.
+Convert a lossless album into `${HOME}/Music AAC` without modifying or deleting the source.
 
 ## Prepare
 
-1. Find the intended album under `${HOME}/Soulseek Downloads` or `${HOME}/Downloads` and confirm that its audio files are FLAC.
-2. Inspect its tags, track order, disc structure, and artwork. Check existing albums in `${HOME}/Music AAC` only when needed to resolve a naming or tagging convention.
-3. Research metadata only when it is missing, contradictory, or suspicious. Prefer release identifiers in the source, MusicBrainz, Cover Art Archive, and official artist or label sources. Ask before proceeding if uncertainty would change the release, track list, or credits.
-4. Use a reliable square front cover, preferably at least 1000×1000. Do not upscale poor artwork when a better source is available.
+1. Locate the FLAC album in `${HOME}/Soulseek Downloads` or `${HOME}/Downloads`.
+2. Inspect tags, track order, disc structure, and artwork (check `${HOME}/Music AAC` only to resolve a naming convention).
+3. Research metadata only if missing, contradictory, or suspicious (release IDs, MusicBrainz, Cover Art Archive, official label). Ask before proceeding if uncertainty affects the release, tracklist, or credits.
+4. Use a square front cover (>=1000x1000 preferred; don't upscale poor art when a better source exists).
 
-Use these output conventions:
-
-- Directory: `Album Artist - Album`
-- File: `01 - Title.m4a`
-- Audio: AAC-LC at 256 kb/s in an M4A container
-- Tags: title, artist, album artist, album, release date, genre, track total, and disc total
-- Preserve verified featured-artist and composer credits.
-
-Do not overwrite an existing final or `.tmp` directory.
+Conventions:
+- Dir: `Album Artist - Album` · File: `01 - Title.m4a` · Audio: AAC-LC 256 kb/s M4A
+- Tags: title, artist, album artist, album, release date, genre, track total, disc total; keep verified featured-artist and composer credits.
+- Never overwrite an existing final or `.tmp` directory. Single-disc only — stop on multi-disc releases.
 
 ## Convert
 
-Stage the album as `Album Artist - Album.tmp` and run:
+Stage as `Album Artist - Album.tmp`:
 
 ```sh
 scripts/transcode_album.sh \
@@ -35,32 +30,12 @@ scripts/transcode_album.sh \
   ALBUM_ARTIST ALBUM RELEASE_DATE GENRE [TRACK_METADATA_JSON]
 ```
 
-Omit the JSON file when source title, artist, track, and composer tags are correct. Otherwise provide one entry per source file:
-
-```json
-[
-  {
-    "source": "01 Example.flac",
-    "track": 1,
-    "title": "Example",
-    "artist": "Artist feat. Guest",
-    "composer": "Composer"
-  }
-]
-```
-
-Use an empty composer only when its absence is verified. The helper refuses an existing output directory, writes the supplied metadata and cover, encodes each track, decodes each result, and checks the track count.
-
-The helper supports single-disc albums only. For a multi-disc release, stop rather than writing incorrect track and disc totals.
+Omit `TRACK_METADATA_JSON` if source title/artist/track/composer tags are clean; otherwise pass one object per source file (`{"source", "track", "title", "artist", "composer"}` — empty `composer` only when verified absent). The helper encodes, decodes to verify, and checks track count.
 
 ## Finish
 
-Before renaming the staged directory, use `ffprobe` to verify:
+Before renaming `.tmp` to final, verify with `ffprobe`:
+- track counts match; every output is AAC-LC with the intended cover;
+- durations within 0.10s of source; filenames and required tags correct; only intended `.m4a` files present.
 
-- source and output counts match;
-- every output has AAC-LC audio and the intended cover;
-- durations differ by no more than 0.10 seconds;
-- filenames and required tags are correct;
-- the directory contains only the intended M4A files.
-
-Rename the directory only after all checks pass. Report the final path, track count, repaired metadata, validation result, and that the source remains intact.
+Rename only after all checks pass. Report final path, track count, repaired metadata, validation result, and that the source is untouched.
