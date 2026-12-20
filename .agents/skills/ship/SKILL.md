@@ -13,12 +13,15 @@ Never assume autonomy unasked:
 - **`full send`:** end-to-end autonomously — prove, review, PR, wait on CI, merge, report.
 - **`full stop`:** same as `full send`, but stop at the gate with the PR open and unmerged. Never merge.
 
-## 1. Clean the history (`jj`)
+## 1. Clean the history & safety check (`jj`)
 
-- Inspect `jj diff -r 'main..@-'` against the target branch.
+Treat committed data as public unless you know the repo is private (and even then, never commit secrets):
+- Review the full diff (`jj diff -r 'main..@-'`) and all new files; preserve unrelated changes.
+- Never commit secrets, credentials, private keys, session data, personal data, or machine-local state.
+- Run a wider secret and history check when changes involve auth, private URLs, generated files, large data, Git history, or other sensitive content.
 - Split mechanical formatting (`bun fmt`) from logic changes so real diffs stay readable.
 - Squash throwaway churn (`jj squash`) — e.g. bumping a dep you delete in the next commit.
-- Check the entire diff, title, and body for secrets, `.env` leaks, private paths, or stray files.
+- Never push, create a public remote, rewrite shared history, or change repository visibility without explicit approval (`full send` covers pushing/merging the task's PR branch). If unsure whether data is safe to publish, stop and ask.
 
 ## 2. Prove it
 

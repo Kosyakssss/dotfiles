@@ -50,13 +50,4 @@ Parallel sessions on this machine are all you, and may all write memories. A sub
 - Configs in `~/Dotfiles` are symlinked via Stow. Respect the directory structure. If we ever want to track some kind of a global config and it can be done using this, use it, don't just make one-off symlinks
 - Use `$HOME`, `~`, XDG paths, or paths derived at runtime. Never commit a user-specific home path such as `/Users/name` or `/home/name`.
 - Do not add useless tests that exist only for the sake of existing and do not actually test anything. A test must exercise observable behavior, not source-code strings, implementation shapes, or that tests exist.
-
-# Public repositories
-
-Treat committed data as public.
-
-- Never commit secrets, credentials, private keys, session data, personal data, or machine-local state.
-- Before committing, review the staged diff and new files. Preserve unrelated changes.
-- Run a wider secret and history check only when changes involve auth, private URLs, generated files, large data, Git history, or other sensitive content.
-- Never push, create a public remote, rewrite shared history, or change repository visibility without explicit approval.
-- If you cannot tell whether data is safe to publish, stop and ask.
+- Never commit secrets/private data or push/change repo visibility without explicit approval; use the `ship` skill when committing, opening PRs, or pushing.
