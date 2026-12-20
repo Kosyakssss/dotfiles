@@ -26,4 +26,5 @@ node_modules
 ^/CONTEXT\.md$
 ^/docs
 ^/manifests
+^/skills-lock\.json$
 ^/\.agents/skills/synced$
