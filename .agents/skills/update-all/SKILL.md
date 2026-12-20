@@ -7,7 +7,8 @@ disable-model-invocation: true
 Run these global updates, continuing after failures:
 
 ```sh
-brew update && brew upgrade
+brew update && brew upgrade --yes
+bun upgrade
 bun update -g
 bun pm untrusted -g
 rustup update

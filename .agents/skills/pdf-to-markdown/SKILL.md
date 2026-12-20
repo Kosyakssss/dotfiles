@@ -71,5 +71,5 @@ uv run --python 3.12 "$HOME/.agents/skills/pdf-to-markdown/scripts/pdf2md.py" bo
 ## Post-processing & verification
 
 - For **long prose** (`extract` mode), check the output for footnotes, small-caps terms, and compound hyphenated words split across line breaks; fix any edge cases before moving into `${HOME}/Notes/Clippings/`.
-- For **complex sparse rowspan tables** (`ocr` mode on 0.8B), spot-check merged-row interior columns against the PDF; increase `--max-edge 2048` if small subscripts or dense tables look cramped.
+- For **complex tables, charts, or diagrams** (`ocr` / `grounding` mode on 0.8B): the calling model MUST render the heavy pages as PNGs (via PyMuPDF) and visually verify/repair sparse merged-row tables, inset plot equations, and chart data tables against the actual page image rather than trusting 0.8B chart digits blindly. When exact figure fidelity matters (e.g. scientific plots), crop the figure using `--mode grounding` normalized `(x1,y1,x2,y2)` coordinates and embed it alongside the text. Increase `--max-edge 2048` if small subscripts or dense tables look cramped.
 - For **Obsidian vault** additions, follow `${HOME}/Notes/My obsidian vault.md`: readable text goes in `${HOME}/Notes/Clippings/` with `urls:` frontmatter and `By: Author`, and link books/stories/papers from `${HOME}/Notes/Library/Books.md` or `${HOME}/Notes/Library/Papers.md`.
