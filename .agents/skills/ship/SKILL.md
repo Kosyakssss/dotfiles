@@ -1,8 +1,10 @@
 ---
 name: ship
 description: >-
-  Clean up commits, verify proof, and ship changes via jj + Tangled or GitHub
-  (PR or direct push). Trigger on "ship", "open a PR", "full send", or "full stop".
+  Craft clean commits, check for secrets/private data, verify proof, and ship
+  changes via jj + Tangled or GitHub (PR or direct push). Use whenever
+  committing changes, cleaning up commit history, opening a PR, pushing, or on
+  "ship", "full send", or "full stop".
 ---
 
 # Ship

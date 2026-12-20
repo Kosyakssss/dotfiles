@@ -50,4 +50,3 @@ Parallel sessions on this machine are all you, and may all write memories. A sub
 - Configs in `~/Dotfiles` are symlinked via Stow. Respect the directory structure. If we ever want to track some kind of a global config and it can be done using this, use it, don't just make one-off symlinks
 - Use `$HOME`, `~`, XDG paths, or paths derived at runtime. Never commit a user-specific home path such as `/Users/name` or `/home/name`.
 - Do not add useless tests that exist only for the sake of existing and do not actually test anything. A test must exercise observable behavior, not source-code strings, implementation shapes, or that tests exist.
-- Never commit secrets/private data or push/change repo visibility without explicit approval; use the `ship` skill when committing, opening PRs, or pushing.
